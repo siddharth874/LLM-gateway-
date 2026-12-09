@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from app.config import get_settings
 from app.providers.gemini import stream_gemini
 from app.providers.groq import stream_groq
+from app.router.load_balancer import WeightedRoundRobin
 from app.schemas.openai import ChatCompletionRequest
 
 
@@ -19,6 +20,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     timeout = httpx.Timeout(
         settings.read_timeout_seconds, connect=settings.connect_timeout_seconds
     )
+    app.state.balancers = {
+        "groq": WeightedRoundRobin(settings.groq_api_keys),
+        "gemini": WeightedRoundRobin(settings.gemini_api_keys),
+    }
     async with httpx.AsyncClient(timeout=timeout) as client:
         app.state.client = client
         yield
@@ -47,10 +52,11 @@ async def chat(body: ChatCompletionRequest, request: Request) -> StreamingRespon
         raise HTTPException(400, "Only stream=true is supported")
     s = get_settings()
     if body.model == "gemini":
-        stream, key, model = stream_gemini, s.gemini_api_keys[0], s.gemini_simple_model
+        provider, stream, model = "gemini", stream_gemini, s.gemini_simple_model
     else:
-        stream, key, model = stream_groq, s.groq_api_keys[0], s.groq_simple_model
-    chunks = stream(request.app.state.client, key.key.get_secret_value(), model, body)
+        provider, stream, model = "groq", stream_groq, s.groq_simple_model
+    key = request.app.state.balancers[provider].next().key.get_secret_value()
+    chunks = stream(request.app.state.client, key, model, body)
 
     try:
         first = await anext(chunks)

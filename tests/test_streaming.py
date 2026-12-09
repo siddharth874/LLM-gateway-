@@ -17,12 +17,16 @@ def example_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "get_settings", lambda: Settings(_env_file=".env.example"))
 
 
-async def ask(provider: Callable[[httpx.Request], httpx.Response]) -> httpx.Response:
+async def ask(
+    provider: Callable[[httpx.Request], httpx.Response], times: int = 1
+) -> httpx.Response:
     fake = httpx.AsyncClient(transport=httpx.MockTransport(provider))
-    main.app.state.client = fake
     gateway = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://t")
-    async with gateway, fake:
-        return await gateway.post("/v1/chat/completions", json=ASK)
+    async with main.lifespan(main.app), gateway, fake:
+        main.app.state.client = fake
+        for _ in range(times):
+            reply = await gateway.post("/v1/chat/completions", json=ASK)
+    return reply
 
 
 async def test_reply_is_streamed_and_bad_chunk_skipped() -> None:
@@ -31,6 +35,21 @@ async def test_reply_is_streamed_and_bad_chunk_skipped() -> None:
     assert reply.status_code == 200
     assert '"Hi"' in reply.text and "oops" not in reply.text
     assert reply.text.endswith("data: [DONE]\n\n")
+
+
+async def test_requests_use_keys_by_weight(monkeypatch: pytest.MonkeyPatch) -> None:
+    keys = [{"key": "A", "weight": 3}, {"key": "B", "weight": 1}]
+    settings = Settings(_env_file=".env.example", groq_api_keys=keys)
+    monkeypatch.setattr(main, "get_settings", lambda: settings)
+    used: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        used.append(request.headers["authorization"])
+        return httpx.Response(200, text=REPLY)
+
+    await ask(provider, times=4)
+
+    assert used == ["Bearer A", "Bearer A", "Bearer B", "Bearer A"]
 
 
 async def test_provider_429_is_passed_on() -> None:
