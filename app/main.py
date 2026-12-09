@@ -4,10 +4,13 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
+import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.config import get_settings
+from app.core.circuit_breaker import CircuitBreaker
+from app.core.guardrails import looks_like_injection, redact
 from app.providers.gemini import stream_gemini
 from app.providers.groq import stream_groq
 from app.router.load_balancer import WeightedRoundRobin
@@ -24,7 +27,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         "groq": WeightedRoundRobin(settings.groq_api_keys),
         "gemini": WeightedRoundRobin(settings.gemini_api_keys),
     }
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    cache = redis.Redis.from_url(
+        settings.redis_url.get_secret_value(), socket_connect_timeout=0.25, socket_timeout=0.25
+    )
+    app.state.breaker = CircuitBreaker(cache)
+    async with cache, httpx.AsyncClient(timeout=timeout) as client:
         app.state.client = client
         yield
 
@@ -46,25 +53,52 @@ async def to_sse(
         await chunks.aclose()
 
 
+PROVIDERS = {
+    "groq": (stream_groq, "groq_simple_model"),
+    "gemini": (stream_gemini, "gemini_simple_model"),
+}
+
+
+def failure_status(error: Exception) -> int:
+    if isinstance(error, httpx.TimeoutException):
+        return 504
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
+        return 429
+    return 502
+
+
+def should_fall_back(error: Exception) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code == 429 or error.response.status_code >= 500
+    return True  # timeouts, dropped connections, empty replies
+
+
 @app.post("/v1/chat/completions")
 async def chat(body: ChatCompletionRequest, request: Request) -> StreamingResponse:
     if not body.stream:
         raise HTTPException(400, "Only stream=true is supported")
-    s = get_settings()
-    if body.model == "gemini":
-        provider, stream, model = "gemini", stream_gemini, s.gemini_simple_model
-    else:
-        provider, stream, model = "groq", stream_groq, s.groq_simple_model
-    key = request.app.state.balancers[provider].next().key.get_secret_value()
-    chunks = stream(request.app.state.client, key, model, body)
+    if any(m.role == "user" and looks_like_injection(m.content) for m in body.messages):
+        raise HTTPException(400, "Prompt rejected by guardrails")
+    clean = [m.model_copy(update={"content": redact(m.content)}) for m in body.messages]
+    body = body.model_copy(update={"messages": clean})
+    state, settings = request.app.state, get_settings()
+    order = ["gemini", "groq"] if body.model == "gemini" else ["groq", "gemini"]
+    status = 503  # stays 503 if every provider's circuit is open
 
-    try:
-        first = await anext(chunks)
-    except httpx.TimeoutException as error:
-        raise HTTPException(504, "Provider timed out") from error
-    except httpx.HTTPStatusError as error:
-        status = 429 if error.response.status_code == 429 else 502
-        raise HTTPException(status, "Provider rejected the request") from error
-    except (httpx.HTTPError, StopAsyncIteration) as error:
-        raise HTTPException(502, "Provider unavailable") from error
-    return StreamingResponse(to_sse(first, chunks), media_type="text/event-stream")
+    for provider in order:
+        if not await state.breaker.allow(provider):
+            continue
+        stream, model_setting = PROVIDERS[provider]
+        key = state.balancers[provider].next().key.get_secret_value()
+        chunks = stream(state.client, key, getattr(settings, model_setting), body)
+        try:
+            first = await anext(chunks)
+        except (httpx.HTTPError, StopAsyncIteration) as error:
+            if not should_fall_back(error):
+                raise HTTPException(502, "Provider rejected the request") from error
+            status = failure_status(error)
+            await state.breaker.record_failure(provider)
+            continue
+        await state.breaker.record_success(provider)
+        return StreamingResponse(to_sse(first, chunks), media_type="text/event-stream")
+    raise HTTPException(status, "No provider could answer")
