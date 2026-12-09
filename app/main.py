@@ -13,6 +13,7 @@ from app.core.circuit_breaker import CircuitBreaker
 from app.core.guardrails import looks_like_injection, redact
 from app.providers.gemini import stream_gemini
 from app.providers.groq import stream_groq
+from app.router.classifier import ComplexityRouter
 from app.router.load_balancer import WeightedRoundRobin
 from app.schemas.openai import ChatCompletionRequest
 
@@ -31,6 +32,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.redis_url.get_secret_value(), socket_connect_timeout=0.25, socket_timeout=0.25
     )
     app.state.breaker = CircuitBreaker(cache)
+    app.state.router = ComplexityRouter()
     async with cache, httpx.AsyncClient(timeout=timeout) as client:
         app.state.client = client
         yield
@@ -53,10 +55,7 @@ async def to_sse(
         await chunks.aclose()
 
 
-PROVIDERS = {
-    "groq": (stream_groq, "groq_simple_model"),
-    "gemini": (stream_gemini, "gemini_simple_model"),
-}
+PROVIDERS = {"groq": stream_groq, "gemini": stream_gemini}
 
 
 def failure_status(error: Exception) -> int:
@@ -82,15 +81,17 @@ async def chat(body: ChatCompletionRequest, request: Request) -> StreamingRespon
     clean = [m.model_copy(update={"content": redact(m.content)}) for m in body.messages]
     body = body.model_copy(update={"messages": clean})
     state, settings = request.app.state, get_settings()
+    prompt = next((m.content for m in reversed(clean) if m.role == "user"), "")
+    tier = state.router.classify(prompt)  # "simple" or "complex"
     order = ["gemini", "groq"] if body.model == "gemini" else ["groq", "gemini"]
     status = 503  # stays 503 if every provider's circuit is open
 
     for provider in order:
         if not await state.breaker.allow(provider):
             continue
-        stream, model_setting = PROVIDERS[provider]
+        model = getattr(settings, f"{provider}_{tier}_model")
         key = state.balancers[provider].next().key.get_secret_value()
-        chunks = stream(state.client, key, getattr(settings, model_setting), body)
+        chunks = PROVIDERS[provider](state.client, key, model, body)
         try:
             first = await anext(chunks)
         except (httpx.HTTPError, StopAsyncIteration) as error:

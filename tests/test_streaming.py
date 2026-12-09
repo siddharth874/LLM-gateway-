@@ -32,6 +32,14 @@ class FakeBreaker:
         self.successes.append(provider)
 
 
+class FakeRouter:
+    def __init__(self, tier: str = "simple") -> None:
+        self.tier = tier
+
+    def classify(self, prompt: str) -> str:
+        return self.tier
+
+
 @pytest.fixture(autouse=True)
 def example_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "get_settings", lambda: Settings(_env_file=".env.example"))
@@ -42,12 +50,14 @@ async def ask(
     times: int = 1,
     breaker: FakeBreaker | None = None,
     payload: dict[str, Any] | None = None,
+    tier: str = "simple",
 ) -> httpx.Response:
     fake = httpx.AsyncClient(transport=httpx.MockTransport(provider))
     gateway = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://t")
     async with main.lifespan(main.app), gateway, fake:
         main.app.state.client = fake
         main.app.state.breaker = breaker or FakeBreaker()
+        main.app.state.router = FakeRouter(tier)
         for _ in range(times):
             reply = await gateway.post("/v1/chat/completions", json=payload or ASK)
     return reply
@@ -168,6 +178,35 @@ async def test_injection_attempt_is_rejected_without_calling_a_provider() -> Non
 
     assert reply.status_code == 400
     assert hosts == []
+
+
+@pytest.mark.parametrize(
+    ("tier", "model"), [("simple", "openai/gpt-oss-20b"), ("complex", "openai/gpt-oss-120b")]
+)
+async def test_router_tier_picks_the_model(tier: str, model: str) -> None:
+    sent: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content.decode())
+        return httpx.Response(200, text=REPLY)
+
+    await ask(provider, tier=tier)
+
+    assert f'"model":"{model}"' in sent[0].replace(" ", "")
+
+
+async def test_fallback_keeps_the_same_tier() -> None:
+    urls: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        if request.url.host == GEMINI_HOST:
+            return httpx.Response(200, text=GEMINI_REPLY)
+        return httpx.Response(500)
+
+    await ask(provider, tier="complex")
+
+    assert "gemini-3.8-flash" in urls[-1]
 
 
 async def test_client_disconnect_closes_provider_stream() -> None:
