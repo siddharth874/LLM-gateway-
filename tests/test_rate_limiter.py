@@ -1,29 +1,14 @@
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
 from typing import Any, cast
 
 import pytest
-import pytest_asyncio
 import redis.asyncio as redis
 from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import RedisError
 
 from app.core.rate_limiter import allow_request
 
 pytestmark = pytest.mark.asyncio
-
-
-@pytest_asyncio.fixture
-async def client() -> AsyncIterator[redis.Redis]:
-    conn = redis.Redis(host="127.0.0.1", socket_connect_timeout=1)
-    try:
-        await conn.ping()
-    except (RedisError, OSError):
-        await conn.aclose()
-        pytest.skip("Redis is not running")
-    yield conn
-    await conn.aclose()
 
 
 def new_owner() -> str:
