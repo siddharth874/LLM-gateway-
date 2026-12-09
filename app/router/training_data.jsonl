@@ -1,0 +1,60 @@
+{"label": "simple", "prompt": "What is the capital of France?"}
+{"label": "simple", "prompt": "Hi, how are you?"}
+{"label": "simple", "prompt": "Translate good morning to Spanish."}
+{"label": "simple", "prompt": "What is 15 plus 27?"}
+{"label": "simple", "prompt": "Who wrote Romeo and Juliet?"}
+{"label": "simple", "prompt": "Define the word ephemeral."}
+{"label": "simple", "prompt": "What time zone is Tokyo in?"}
+{"label": "simple", "prompt": "Give me a synonym for happy."}
+{"label": "simple", "prompt": "How many days are in a leap year?"}
+{"label": "simple", "prompt": "What is the boiling point of water?"}
+{"label": "simple", "prompt": "Spell the word necessary."}
+{"label": "simple", "prompt": "What color do you get mixing blue and yellow?"}
+{"label": "simple", "prompt": "Who painted the Mona Lisa?"}
+{"label": "simple", "prompt": "Is a tomato a fruit?"}
+{"label": "simple", "prompt": "What does CPU stand for?"}
+{"label": "simple", "prompt": "Tell me a short joke."}
+{"label": "simple", "prompt": "What is the largest planet?"}
+{"label": "simple", "prompt": "Convert 10 kilometers to miles."}
+{"label": "simple", "prompt": "What is the plural of mouse?"}
+{"label": "simple", "prompt": "Say thank you in French."}
+{"label": "simple", "prompt": "What day comes after Friday?"}
+{"label": "simple", "prompt": "Name three primary colors."}
+{"label": "simple", "prompt": "How do you say hello in Japanese?"}
+{"label": "simple", "prompt": "What is the chemical symbol for gold?"}
+{"label": "simple", "prompt": "What does HTTP stand for?"}
+{"label": "simple", "prompt": "Write a one-line greeting for my coworker."}
+{"label": "simple", "prompt": "Is 17 a prime number?"}
+{"label": "simple", "prompt": "What is the opposite of ancient?"}
+{"label": "simple", "prompt": "How many continents are there?"}
+{"label": "simple", "prompt": "What is an adjective?"}
+{"label": "complex", "prompt": "Design a distributed rate limiter for a multi-region API gateway and explain the consistency trade-offs."}
+{"label": "complex", "prompt": "Write a Python function that parses a CSV, validates each row against a schema, and reports errors with line numbers, then explain its complexity."}
+{"label": "complex", "prompt": "Compare the CAP theorem implications of Cassandra, DynamoDB and Spanner for a payments system."}
+{"label": "complex", "prompt": "Explain step by step how the Raft consensus algorithm handles leader election and log replication during a network partition."}
+{"label": "complex", "prompt": "Review this SQL query for performance problems and propose an indexing strategy for a table with a billion rows."}
+{"label": "complex", "prompt": "Derive the gradient of the cross-entropy loss with softmax and show why it simplifies."}
+{"label": "complex", "prompt": "Draft a migration plan to move a monolith to microservices, including data ownership, rollout order and rollback."}
+{"label": "complex", "prompt": "Analyze the pros and cons of event sourcing versus CRUD for an inventory system and recommend one."}
+{"label": "complex", "prompt": "Write a detailed threat model for a web app that handles OAuth logins and stores payment tokens."}
+{"label": "complex", "prompt": "Implement an LRU cache in Rust with thread safety and explain the borrow checker issues you handle."}
+{"label": "complex", "prompt": "Explain how transformers handle long context, and compare sparse attention with sliding-window approaches."}
+{"label": "complex", "prompt": "Optimize this recursive algorithm to run in linear time and prove its correctness."}
+{"label": "complex", "prompt": "Plan a 12-week study schedule for learning machine learning from scratch with weekly milestones and trade-offs."}
+{"label": "complex", "prompt": "Debug why a Kubernetes pod keeps restarting with OOMKilled and describe how to find the root cause step by step."}
+{"label": "complex", "prompt": "Compare three approaches to prompt-injection defense and evaluate how each fails against adaptive attackers."}
+{"label": "complex", "prompt": "Write a legal-style summary of the risks in this contract clause and suggest alternative wording."}
+{"label": "complex", "prompt": "Design a schema and API for a multi-tenant billing system with usage-based pricing and proration."}
+{"label": "complex", "prompt": "Explain the difference between optimistic and pessimistic locking and when each causes deadlocks under high contention."}
+{"label": "complex", "prompt": "Prove that the sum of the first n odd numbers equals n squared, then generalize the argument."}
+{"label": "complex", "prompt": "Build a step-by-step strategy for reducing p99 latency in a service that fans out to ten downstream calls."}
+{"label": "complex", "prompt": "Refactor this 300-line function into testable units and explain each design decision."}
+{"label": "complex", "prompt": "Evaluate the trade-offs between vector databases and brute-force similarity search at 10 million embeddings."}
+{"label": "complex", "prompt": "Write a detailed postmortem template and fill it in for a database outage caused by a bad migration."}
+{"label": "complex", "prompt": "Explain how to fine-tune a language model with LoRA, including memory costs, hyperparameters and evaluation pitfalls."}
+{"label": "complex", "prompt": "Create a financial model comparing renting versus buying a home over 20 years with sensitivity analysis."}
+{"label": "complex", "prompt": "Describe how garbage collection in the JVM works and how to tune G1 for a latency-sensitive service."}
+{"label": "complex", "prompt": "Write a compiler front end for a small expression language including a lexer, parser and error recovery."}
+{"label": "complex", "prompt": "Compare Bayesian and frequentist approaches to A/B testing, including when peeking invalidates results."}
+{"label": "complex", "prompt": "Design the architecture for a real-time collaborative editor and explain how you resolve conflicting edits."}
+{"label": "complex", "prompt": "Analyze why this concurrent program has a race condition and give two different fixes with their trade-offs."}
