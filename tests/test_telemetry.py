@@ -1,7 +1,31 @@
+import asyncpg
 import pytest
 from prometheus_client import REGISTRY as DEFAULT_REGISTRY
 
+from app.config import Settings
 from app.telemetry import metrics
+from app.telemetry.cost import (
+    PRICES,
+    RECORD_SQL,
+    SCHEMA_SQL,
+    cheapest_cost,
+    estimate_cost,
+    estimate_tokens,
+    record_cost,
+)
+
+MODEL = "openai/gpt-oss-20b"
+
+
+class FakeDb:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def execute(self, sql: str, *args: object) -> None:
+        if self.error:
+            raise self.error
+        self.calls.append((sql, args))
 
 
 def value(name: str, **labels: str) -> float:
@@ -58,3 +82,98 @@ def test_gateway_metrics_stay_out_of_the_global_registry() -> None:
     metrics.CACHE_LOOKUPS.labels("hit").inc()
 
     assert DEFAULT_REGISTRY.get_sample_value("gateway_cache_lookups_total", {"result": "hit"}) is None
+
+
+@pytest.mark.parametrize(("characters", "tokens"), [(0, 0), (3, 0), (4, 1), (400, 100)])
+def test_token_estimate_is_four_characters_per_token(characters: int, tokens: int) -> None:
+    assert estimate_tokens("a" * characters) == tokens
+
+
+def test_cost_matches_a_hand_calculation() -> None:
+    # 100 tokens in and 500 out: (100 * 0.075 + 500 * 0.30) / 1,000,000
+    assert estimate_cost(MODEL, "x" * 400, "y" * 2000) == pytest.approx(0.0001575)
+
+
+def test_longer_answers_cost_more() -> None:
+    assert estimate_cost(MODEL, "hi", "a" * 4000) > estimate_cost(MODEL, "hi", "a" * 40)
+
+
+def test_empty_text_costs_nothing() -> None:
+    assert estimate_cost(MODEL, "", "") == 0.0
+
+
+def test_unknown_model_counts_as_free_and_warns(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING"):
+        assert estimate_cost("made-up-model", "x" * 400, "y" * 400) == 0.0
+
+    assert "No price for model made-up-model" in caplog.text
+
+
+def test_every_configured_model_has_a_price() -> None:
+    settings = Settings(_env_file=".env.example")
+    configured = {
+        settings.groq_simple_model,
+        settings.groq_complex_model,
+        settings.gemini_simple_model,
+        settings.gemini_complex_model,
+    }
+
+    assert configured <= PRICES.keys()
+
+
+def test_cheapest_cost_is_the_floor_for_every_model() -> None:
+    prompt, answer = "x" * 400, "y" * 2000
+    floor = cheapest_cost(prompt, answer)
+
+    assert all(floor <= estimate_cost(model, prompt, answer) for model in PRICES)
+    assert floor in {estimate_cost(model, prompt, answer) for model in PRICES}
+
+
+@pytest.mark.asyncio
+async def test_ledger_writes_one_row_with_the_right_values() -> None:
+    db = FakeDb()
+
+    await record_cost(db, "groq", MODEL, 0.0001575, 0.0)
+
+    sql, args = db.calls[0]
+    assert sql == RECORD_SQL and len(db.calls) == 1
+    assert args == ("anonymous", "groq", MODEL, 0.0001575, 0.0)
+    assert len(args) == RECORD_SQL.count("$")  # one value for every blank in the SQL
+
+
+@pytest.mark.asyncio
+async def test_cache_hit_row_records_the_savings_and_the_owner() -> None:
+    db = FakeDb()
+
+    await record_cost(db, "cache", "cache", 0.0, 0.002, owner="alice")
+
+    assert db.calls[0][1] == ("alice", "cache", "cache", 0.0, 0.002)
+
+
+@pytest.mark.asyncio
+async def test_no_database_means_the_ledger_is_off() -> None:
+    assert await record_cost(None, "groq", MODEL, 0.1, 0.0) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [OSError("down"), asyncpg.PostgresError("down"), asyncpg.InterfaceError("closed")]
+)
+async def test_database_failure_never_breaks_the_request(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING"):
+        await record_cost(FakeDb(error), "groq", MODEL, 0.1, 0.0)
+
+    assert "Cost ledger unavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unexpected_bugs_are_not_hidden() -> None:
+    with pytest.raises(ValueError):
+        await record_cost(FakeDb(ValueError("bug")), "groq", MODEL, 0.1, 0.0)
+
+
+def test_table_has_every_column_the_insert_uses() -> None:
+    for column in ("owner", "provider", "model", "cost_usd", "saved_usd"):
+        assert column in SCHEMA_SQL and column in RECORD_SQL
