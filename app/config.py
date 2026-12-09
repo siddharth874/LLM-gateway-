@@ -24,6 +24,8 @@ class Settings(BaseSettings):
 
     connect_timeout_seconds: PositiveFloat = 5
     read_timeout_seconds: PositiveFloat = 30
+    # Measured on 24 prompt pairs: 0.95 gave no wrong hits, 0.92 gave two.
+    cache_threshold: PositiveFloat = 0.95
 
     redis_url: SecretStr
     database_url: SecretStr
