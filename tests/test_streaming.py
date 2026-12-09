@@ -43,6 +43,21 @@ class FakeRouter:
 @pytest.fixture(autouse=True)
 def example_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "get_settings", lambda: Settings(_env_file=".env.example"))
+    monkeypatch.setattr(main, "load_embedder", lambda: None)  # never load the 67 MB model
+
+
+class FakeCache:
+    def __init__(self, hit: str | None = None) -> None:
+        self.hit = hit
+        self.looked_up: list[str] = []
+        self.saved: list[tuple[str, str]] = []
+
+    async def get(self, prompt: str) -> str | None:
+        self.looked_up.append(prompt)
+        return self.hit
+
+    async def put(self, prompt: str, answer: str) -> None:
+        self.saved.append((prompt, answer))
 
 
 async def ask(
@@ -51,6 +66,7 @@ async def ask(
     breaker: FakeBreaker | None = None,
     payload: dict[str, Any] | None = None,
     tier: str = "simple",
+    cache: FakeCache | None = None,
 ) -> httpx.Response:
     fake = httpx.AsyncClient(transport=httpx.MockTransport(provider))
     gateway = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://t")
@@ -58,6 +74,7 @@ async def ask(
         main.app.state.client = fake
         main.app.state.breaker = breaker or FakeBreaker()
         main.app.state.router = FakeRouter(tier)
+        main.app.state.cache = cache
         for _ in range(times):
             reply = await gateway.post("/v1/chat/completions", json=payload or ASK)
     return reply
@@ -226,3 +243,102 @@ async def test_client_disconnect_closes_provider_stream() -> None:
     await stream.aclose()
 
     assert closed
+
+
+async def test_cache_hit_answers_without_calling_a_provider() -> None:
+    calls: list[str] = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(200, text=REPLY)
+
+    reply = await ask(provider, cache=FakeCache(hit="Cached answer"))
+
+    assert reply.status_code == 200
+    assert '"Cached answer"' in reply.text and reply.text.endswith("data: [DONE]\n\n")
+    assert calls == []
+
+
+async def test_cache_miss_saves_the_finished_answer() -> None:
+    cache = FakeCache()
+
+    await ask(lambda request: httpx.Response(200, text=REPLY), cache=cache)
+
+    assert cache.saved == [("hi", "Hi")]
+
+
+async def test_conversation_with_history_skips_the_cache() -> None:
+    cache = FakeCache(hit="Cached answer")
+    chat = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "user", "content": "and now?"},
+    ]
+
+    reply = await ask(
+        lambda request: httpx.Response(200, text=REPLY),
+        payload={**ASK, "messages": chat},
+        cache=cache,
+    )
+
+    assert "Cached answer" not in reply.text
+    assert cache.looked_up == [] and cache.saved == []
+
+
+async def test_private_details_never_reach_the_cache() -> None:
+    cache = FakeCache()
+
+    await ask(
+        lambda request: httpx.Response(200, text=REPLY),
+        payload=say("Mail sam@example.com"),
+        cache=cache,
+    )
+
+    assert "[EMAIL]" in cache.looked_up[0] and "sam@example.com" not in cache.looked_up[0]
+    assert "sam@example.com" not in cache.saved[0][0]
+
+
+async def test_broken_stream_is_not_saved() -> None:
+    saved: list[str] = []
+
+    async def on_done(answer: str) -> None:
+        saved.append(answer)
+
+    async def provider() -> AsyncGenerator[dict[str, Any], None]:
+        yield {"choices": [{"delta": {"content": "half"}}]}
+        raise httpx.ReadError("connection lost")
+
+    first = {"choices": [{"delta": {"content": "The "}}]}
+    pieces = [piece async for piece in main.to_sse(first, provider(), on_done)]
+
+    assert "Provider stream failed" in pieces[-1]
+    assert saved == []
+
+
+async def test_client_disconnect_is_not_saved() -> None:
+    saved: list[str] = []
+
+    async def on_done(answer: str) -> None:
+        saved.append(answer)
+
+    async def provider() -> AsyncGenerator[dict[str, Any], None]:
+        yield {"choices": [{"delta": {"content": "two"}}]}
+        yield {"choices": [{"delta": {"content": "three"}}]}
+
+    stream = main.to_sse({"choices": [{"delta": {"content": "one"}}]}, provider(), on_done)
+    await anext(stream)
+    await stream.aclose()
+
+    assert saved == []
+
+
+async def test_missing_embedder_turns_the_cache_off() -> None:
+    async with main.lifespan(main.app):
+        assert main.app.state.cache is None
+
+
+async def test_working_embedder_turns_the_cache_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main, "load_embedder", lambda: lambda text: [1.0, 0.0])
+
+    async with main.lifespan(main.app):
+        assert isinstance(main.app.state.cache, main.SemanticCache)

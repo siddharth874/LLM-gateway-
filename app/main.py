@@ -1,5 +1,6 @@
+import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -8,6 +9,8 @@ import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from app.cache.embedder import load_embedder
+from app.cache.semantic_cache import SemanticCache
 from app.config import get_settings
 from app.core.circuit_breaker import CircuitBreaker
 from app.core.guardrails import looks_like_injection, redact
@@ -28,12 +31,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         "groq": WeightedRoundRobin(settings.groq_api_keys),
         "gemini": WeightedRoundRobin(settings.gemini_api_keys),
     }
-    cache = redis.Redis.from_url(
+    store = redis.Redis.from_url(
         settings.redis_url.get_secret_value(), socket_connect_timeout=0.25, socket_timeout=0.25
     )
-    app.state.breaker = CircuitBreaker(cache)
+    app.state.breaker = CircuitBreaker(store)
     app.state.router = ComplexityRouter()
-    async with cache, httpx.AsyncClient(timeout=timeout) as client:
+    embed = await asyncio.to_thread(load_embedder)  # the first run downloads the model
+    app.state.cache = (
+        SemanticCache(store, embed, threshold=settings.cache_threshold) if embed else None
+    )
+    async with store, httpx.AsyncClient(timeout=timeout) as client:
         app.state.client = client
         yield
 
@@ -41,14 +48,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(lifespan=lifespan)
 
 
+def delta_text(chunk: dict[str, Any]) -> str:
+    choices = chunk.get("choices") or [{}]
+    return choices[0].get("delta", {}).get("content") or ""
+
+
+async def replay(answer: str) -> AsyncIterator[str]:
+    chunk = {"choices": [{"index": 0, "delta": {"content": answer}, "finish_reason": "stop"}]}
+    yield f"data: {json.dumps(chunk)}\n\n"
+    yield "data: [DONE]\n\n"
+
+
 async def to_sse(
-    first: dict[str, Any], chunks: AsyncGenerator[dict[str, Any], None]
+    first: dict[str, Any],
+    chunks: AsyncGenerator[dict[str, Any], None],
+    on_done: Callable[[str], Awaitable[None]] | None = None,
 ) -> AsyncIterator[str]:
+    parts = [delta_text(first)]
     try:
         yield f"data: {json.dumps(first)}\n\n"
         async for chunk in chunks:
+            parts.append(delta_text(chunk))
             yield f"data: {json.dumps(chunk)}\n\n"
         yield "data: [DONE]\n\n"
+        if on_done and (answer := "".join(parts)):  # only reached when the stream finished
+            await on_done(answer)
     except httpx.HTTPError:
         yield 'data: {"error": {"message": "Provider stream failed"}}\n\n'
     finally:
@@ -82,6 +106,11 @@ async def chat(body: ChatCompletionRequest, request: Request) -> StreamingRespon
     body = body.model_copy(update={"messages": clean})
     state, settings = request.app.state, get_settings()
     prompt = next((m.content for m in reversed(clean) if m.role == "user"), "")
+    # Only single-message chats are cached: with history, the same words can need a new answer.
+    cache = state.cache if len(clean) == 1 else None
+    if cache and (hit := await cache.get(prompt)) is not None:
+        return StreamingResponse(replay(hit), media_type="text/event-stream")
+    on_done = (lambda answer: cache.put(prompt, answer)) if cache else None
     tier = state.router.classify(prompt)  # "simple" or "complex"
     order = ["gemini", "groq"] if body.model == "gemini" else ["groq", "gemini"]
     status = 503  # stays 503 if every provider's circuit is open
@@ -101,5 +130,5 @@ async def chat(body: ChatCompletionRequest, request: Request) -> StreamingRespon
             await state.breaker.record_failure(provider)
             continue
         await state.breaker.record_success(provider)
-        return StreamingResponse(to_sse(first, chunks), media_type="text/event-stream")
+        return StreamingResponse(to_sse(first, chunks, on_done), media_type="text/event-stream")
     raise HTTPException(status, "No provider could answer")
