@@ -6,6 +6,8 @@ import pytest
 
 import app.main as main
 from app.config import Settings
+from app.telemetry import metrics
+from app.telemetry.cost import cheapest_cost, estimate_cost
 
 pytestmark = pytest.mark.asyncio
 ASK = {"model": "groq", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
@@ -45,6 +47,22 @@ def example_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "get_settings", lambda: Settings(_env_file=".env.example"))
     monkeypatch.setattr(main, "load_embedder", lambda: None)  # never load the 67 MB model
 
+    async def no_database(dsn: str) -> None:  # never touch a real Postgres
+        return None
+
+    monkeypatch.setattr(main, "connect_ledger", no_database)
+
+
+class FakeLedger:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.rows: list[tuple[object, ...]] = []
+
+    async def execute(self, sql: str, *args: object) -> None:
+        if self.error:
+            raise self.error
+        self.rows.append(args)
+
 
 class FakeCache:
     def __init__(self, hit: str | None = None) -> None:
@@ -67,6 +85,7 @@ async def ask(
     payload: dict[str, Any] | None = None,
     tier: str = "simple",
     cache: FakeCache | None = None,
+    db: FakeLedger | None = None,
 ) -> httpx.Response:
     fake = httpx.AsyncClient(transport=httpx.MockTransport(provider))
     gateway = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://t")
@@ -75,6 +94,7 @@ async def ask(
         main.app.state.breaker = breaker or FakeBreaker()
         main.app.state.router = FakeRouter(tier)
         main.app.state.cache = cache
+        main.app.state.db = db
         for _ in range(times):
             reply = await gateway.post("/v1/chat/completions", json=payload or ASK)
     return reply
@@ -342,3 +362,160 @@ async def test_working_embedder_turns_the_cache_on(monkeypatch: pytest.MonkeyPat
 
     async with main.lifespan(main.app):
         assert isinstance(main.app.state.cache, main.SemanticCache)
+
+
+def reading(name: str, **labels: str) -> float:
+    return metrics.REGISTRY.get_sample_value(name, labels) or 0.0
+
+
+GROQ_SERVED = {"provider": "groq", "tier": "simple", "outcome": "served"}
+
+
+async def test_served_request_and_first_word_are_counted() -> None:
+    served = reading("gateway_requests_total", **GROQ_SERVED)
+    waits = reading("gateway_time_to_first_token_seconds_count", provider="groq")
+
+    await ask(lambda request: httpx.Response(200, text=REPLY))
+
+    assert reading("gateway_requests_total", **GROQ_SERVED) == served + 1
+    assert reading("gateway_time_to_first_token_seconds_count", provider="groq") == waits + 1
+
+
+async def test_cache_hit_is_counted_and_no_provider_request_is_counted() -> None:
+    hits = reading("gateway_cache_lookups_total", result="hit")
+    cached = reading("gateway_requests_total", provider="cache", tier="none", outcome="cache_hit")
+    served = reading("gateway_requests_total", **GROQ_SERVED)
+
+    await ask(lambda request: httpx.Response(200, text=REPLY), cache=FakeCache(hit="Cached"))
+
+    assert reading("gateway_cache_lookups_total", result="hit") == hits + 1
+    assert reading(
+        "gateway_requests_total", provider="cache", tier="none", outcome="cache_hit"
+    ) == cached + 1
+    assert reading("gateway_requests_total", **GROQ_SERVED) == served
+
+
+async def test_cache_miss_is_counted() -> None:
+    misses = reading("gateway_cache_lookups_total", result="miss")
+
+    await ask(lambda request: httpx.Response(200, text=REPLY), cache=FakeCache())
+
+    assert reading("gateway_cache_lookups_total", result="miss") == misses + 1
+
+
+async def test_chats_that_skip_the_cache_are_not_counted_as_lookups() -> None:
+    lookups = reading("gateway_cache_lookups_total", result="miss")
+    chat = [{"role": "assistant", "content": "hello"}, {"role": "user", "content": "hi"}]
+
+    await ask(
+        lambda request: httpx.Response(200, text=REPLY),
+        payload={**ASK, "messages": chat},
+        cache=FakeCache(),
+    )
+
+    assert reading("gateway_cache_lookups_total", result="miss") == lookups
+
+
+async def test_fallback_is_counted_and_the_backup_is_credited() -> None:
+    fallbacks = reading("gateway_fallbacks_total", provider="groq")
+    gemini = reading(
+        "gateway_requests_total", provider="gemini", tier="simple", outcome="served"
+    )
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        if request.url.host == GEMINI_HOST:
+            return httpx.Response(200, text=GEMINI_REPLY)
+        return httpx.Response(500)
+
+    await ask(provider)
+
+    assert reading("gateway_fallbacks_total", provider="groq") == fallbacks + 1
+    assert reading(
+        "gateway_requests_total", provider="gemini", tier="simple", outcome="served"
+    ) == gemini + 1
+
+
+async def test_every_provider_failing_is_counted_as_failed() -> None:
+    failed = reading("gateway_requests_total", provider="none", tier="simple", outcome="failed")
+    groq = reading("gateway_fallbacks_total", provider="groq")
+    gemini = reading("gateway_fallbacks_total", provider="gemini")
+
+    reply = await ask(lambda request: httpx.Response(500))
+
+    assert reply.status_code == 502
+    assert reading(
+        "gateway_requests_total", provider="none", tier="simple", outcome="failed"
+    ) == failed + 1
+    assert reading("gateway_fallbacks_total", provider="groq") == groq + 1
+    assert reading("gateway_fallbacks_total", provider="gemini") == gemini + 1
+
+
+async def test_rejected_request_is_failed_but_not_a_fallback() -> None:
+    failed = reading("gateway_requests_total", provider="groq", tier="simple", outcome="failed")
+    fallbacks = reading("gateway_fallbacks_total", provider="groq")
+
+    await ask(lambda request: httpx.Response(400))
+
+    assert reading(
+        "gateway_requests_total", provider="groq", tier="simple", outcome="failed"
+    ) == failed + 1
+    assert reading("gateway_fallbacks_total", provider="groq") == fallbacks
+
+
+async def test_metrics_page_serves_prometheus_text() -> None:
+    gateway = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://t")
+    async with gateway:
+        page = await gateway.get("/metrics")
+
+    assert page.status_code == 200
+    assert page.headers["content-type"].startswith("text/plain")
+    assert "# TYPE gateway_requests_total counter" in page.text
+
+
+async def test_finished_answer_writes_one_ledger_row() -> None:
+    ledger, prompt = FakeLedger(), "tell me a story " * 25
+
+    await ask(lambda request: httpx.Response(200, text=REPLY), payload=say(prompt), db=ledger)
+
+    owner, provider, model, cost, saved = ledger.rows[0]
+    assert (owner, provider, model, saved) == ("anonymous", "groq", "openai/gpt-oss-20b", 0.0)
+    assert cost == pytest.approx(estimate_cost(model, prompt, "Hi")) and cost > 0
+    assert len(ledger.rows) == 1
+
+
+async def test_cache_hit_writes_savings_to_the_ledger_and_the_page() -> None:
+    ledger, prompt, answer = FakeLedger(), "tell me a story " * 25, "yes " * 500
+    before = reading("gateway_cost_saved_usd_total")
+
+    await ask(
+        lambda request: httpx.Response(200, text=REPLY),
+        payload=say(prompt),
+        cache=FakeCache(hit=answer),
+        db=ledger,
+    )
+
+    saved = cheapest_cost(prompt, answer)
+    assert saved > 0
+    assert ledger.rows == [("anonymous", "cache", "cache", 0.0, saved)]
+    assert reading("gateway_cost_saved_usd_total") == pytest.approx(before + saved)
+
+
+async def test_ledger_failure_does_not_break_the_answer_or_the_cache() -> None:
+    cache = FakeCache()
+
+    reply = await ask(
+        lambda request: httpx.Response(200, text=REPLY),
+        cache=cache,
+        db=FakeLedger(OSError("down")),
+    )
+
+    assert reply.status_code == 200 and reply.text.endswith("data: [DONE]\n\n")
+    assert cache.saved == [("hi", "Hi")]
+
+
+async def test_failed_request_writes_no_ledger_row() -> None:
+    ledger = FakeLedger()
+
+    await ask(lambda request: httpx.Response(500), db=ledger)
+
+    assert ledger.rows == []

@@ -9,6 +9,7 @@ from app.telemetry.cost import (
     RECORD_SQL,
     SCHEMA_SQL,
     cheapest_cost,
+    connect_ledger,
     estimate_cost,
     estimate_tokens,
     record_cost,
@@ -172,6 +173,62 @@ async def test_database_failure_never_breaks_the_request(
 async def test_unexpected_bugs_are_not_hidden() -> None:
     with pytest.raises(ValueError):
         await record_cost(FakeDb(ValueError("bug")), "groq", MODEL, 0.1, 0.0)
+
+
+class FakePool:
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error = error
+        self.executed: list[str] = []
+        self.closed = False
+
+    async def execute(self, sql: str) -> None:
+        if self.error:
+            raise self.error
+        self.executed.append(sql)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_connect_ledger_creates_the_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = FakePool()
+
+    async def create_pool(dsn: str, **options: object) -> FakePool:
+        return pool
+
+    monkeypatch.setattr(asyncpg, "create_pool", create_pool)
+
+    assert await connect_ledger("postgresql://fake") is pool
+    assert pool.executed == [SCHEMA_SQL]
+
+
+@pytest.mark.asyncio
+async def test_unreachable_postgres_turns_the_ledger_off(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def create_pool(dsn: str, **options: object) -> None:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(asyncpg, "create_pool", create_pool)
+
+    with caplog.at_level("WARNING"):
+        assert await connect_ledger("postgresql://fake") is None
+
+    assert "cost ledger disabled" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_table_setup_closes_the_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = FakePool(error=asyncpg.PostgresError("no rights"))
+
+    async def create_pool(dsn: str, **options: object) -> FakePool:
+        return pool
+
+    monkeypatch.setattr(asyncpg, "create_pool", create_pool)
+
+    assert await connect_ledger("postgresql://fake") is None
+    assert pool.closed  # no leaked connections
 
 
 def test_table_has_every_column_the_insert_uses() -> None:

@@ -18,7 +18,7 @@ CACHE_LOOKUPS = Counter(
     "gateway_cache_lookups_total", "Semantic cache lookups", ["result"], registry=REGISTRY
 )
 FALLBACKS = Counter(
-    "gateway_fallbacks_total", "Provider failures that moved to the next one", ["provider"],
+    "gateway_fallbacks_total", "Provider attempts that failed (the next provider is then tried)", ["provider"],
     registry=REGISTRY,
 )
 TIME_TO_FIRST_TOKEN = Histogram(

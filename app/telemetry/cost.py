@@ -49,6 +49,20 @@ def cheapest_cost(prompt: str, answer: str) -> float:
     return min(estimate_cost(model, prompt, answer) for model in PRICES)
 
 
+async def connect_ledger(dsn: str) -> asyncpg.Pool | None:
+    """Open the pool and make sure the table exists; None means the ledger stays off."""
+    pool = None
+    try:
+        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=5, timeout=2)
+        await pool.execute(SCHEMA_SQL)
+        return pool
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError):  # includes timeouts
+        if pool:
+            await pool.close()
+        logger.warning("Postgres unavailable, cost ledger disabled")
+        return None
+
+
 async def record_cost(
     db: asyncpg.Pool | None,
     provider: str,

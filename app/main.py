@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -7,7 +8,7 @@ from typing import Any
 import httpx
 import redis.asyncio as redis
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from app.cache.embedder import load_embedder
 from app.cache.semantic_cache import SemanticCache
@@ -19,6 +20,8 @@ from app.providers.groq import stream_groq
 from app.router.classifier import ComplexityRouter
 from app.router.load_balancer import WeightedRoundRobin
 from app.schemas.openai import ChatCompletionRequest
+from app.telemetry import metrics
+from app.telemetry.cost import cheapest_cost, connect_ledger, estimate_cost, record_cost
 
 
 @asynccontextmanager
@@ -40,9 +43,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.cache = (
         SemanticCache(store, embed, threshold=settings.cache_threshold) if embed else None
     )
-    async with store, httpx.AsyncClient(timeout=timeout) as client:
-        app.state.client = client
-        yield
+    db = await connect_ledger(settings.database_url.get_secret_value())
+    app.state.db = db
+    try:
+        async with store, httpx.AsyncClient(timeout=timeout) as client:
+            app.state.client = client
+            yield
+    finally:
+        if db:
+            await db.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -98,6 +107,7 @@ def should_fall_back(error: Exception) -> bool:
 
 @app.post("/v1/chat/completions")
 async def chat(body: ChatCompletionRequest, request: Request) -> StreamingResponse:
+    start = time.perf_counter()
     if not body.stream:
         raise HTTPException(400, "Only stream=true is supported")
     if any(m.role == "user" and looks_like_injection(m.content) for m in body.messages):
@@ -108,9 +118,16 @@ async def chat(body: ChatCompletionRequest, request: Request) -> StreamingRespon
     prompt = next((m.content for m in reversed(clean) if m.role == "user"), "")
     # Only single-message chats are cached: with history, the same words can need a new answer.
     cache = state.cache if len(clean) == 1 else None
-    if cache and (hit := await cache.get(prompt)) is not None:
-        return StreamingResponse(replay(hit), media_type="text/event-stream")
-    on_done = (lambda answer: cache.put(prompt, answer)) if cache else None
+    if cache:
+        hit = await cache.get(prompt)
+        metrics.CACHE_LOOKUPS.labels("hit" if hit is not None else "miss").inc()
+        if hit is not None:
+            saved = cheapest_cost(prompt, hit)
+            metrics.REQUESTS.labels("cache", "none", "cache_hit").inc()
+            metrics.COST_SAVED_USD.inc(saved)
+            await record_cost(state.db, "cache", "cache", 0.0, saved)
+            return StreamingResponse(replay(hit), media_type="text/event-stream")
+    sent = " ".join(m.content for m in clean)  # everything the provider is billed for
     tier = state.router.classify(prompt)  # "simple" or "complex"
     order = ["gemini", "groq"] if body.model == "gemini" else ["groq", "gemini"]
     status = 503  # stays 503 if every provider's circuit is open
@@ -125,10 +142,27 @@ async def chat(body: ChatCompletionRequest, request: Request) -> StreamingRespon
             first = await anext(chunks)
         except (httpx.HTTPError, StopAsyncIteration) as error:
             if not should_fall_back(error):
+                metrics.REQUESTS.labels(provider, tier, "failed").inc()
                 raise HTTPException(502, "Provider rejected the request") from error
             status = failure_status(error)
             await state.breaker.record_failure(provider)
+            metrics.FALLBACKS.labels(provider).inc()
             continue
         await state.breaker.record_success(provider)
-        return StreamingResponse(to_sse(first, chunks, on_done), media_type="text/event-stream")
+        metrics.TIME_TO_FIRST_TOKEN.labels(provider).observe(time.perf_counter() - start)
+        metrics.REQUESTS.labels(provider, tier, "served").inc()
+
+        async def finish(answer: str) -> None:  # runs only after the stream ended cleanly
+            await record_cost(state.db, provider, model, estimate_cost(model, sent, answer), 0.0)
+            if cache:
+                await cache.put(prompt, answer)
+
+        return StreamingResponse(to_sse(first, chunks, finish), media_type="text/event-stream")
+    metrics.REQUESTS.labels("none", tier, "failed").inc()
     raise HTTPException(status, "No provider could answer")
+
+
+@app.get("/metrics")
+async def prometheus_metrics() -> Response:
+    body, content_type = metrics.render()
+    return Response(body, media_type=content_type)
