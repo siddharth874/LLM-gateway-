@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -25,6 +26,28 @@ MEANING = {
 
 def embed(text: str) -> np.ndarray:
     return np.array(MEANING[text])
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+async def test_embeddings_never_run_more_than_the_limit_at_once(limit: int) -> None:
+    running = peak = 0
+    lock = threading.Lock()
+
+    def slow_embed(text: str) -> np.ndarray:
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.03)
+        with lock:
+            running -= 1
+        return np.array([1.0, 0.0])
+
+    cache = SemanticCache(cast(redis.Redis, object()), slow_embed, max_embeddings=limit)
+
+    await asyncio.gather(*(cache._vector(f"question {i}") for i in range(10)))
+
+    assert peak == limit  # busy right up to the limit, never past it
 
 
 @pytest_asyncio.fixture

@@ -21,14 +21,18 @@ class SemanticCache:
         max_entries: int = 500,
         ttl_s: int = 3600,
         prefix: str = "cache",
+        max_embeddings: int = 2,
     ) -> None:
         self._client, self._embed = client, embed
         self._threshold, self._max_entries, self._ttl_s = threshold, max_entries, ttl_s
         self._prefix = prefix
+        self._slots = asyncio.Semaphore(max_embeddings)
 
     async def _vector(self, text: str) -> np.ndarray:
         # Embedding is heavy CPU work, so it runs in a thread and never blocks the event loop.
-        raw = await asyncio.to_thread(self._embed, text)
+        # A few at a time: many at once starve the loop, and Redis replies then miss their timeout.
+        async with self._slots:
+            raw = await asyncio.to_thread(self._embed, text)
         vector = np.asarray(raw, dtype=np.float32)
         return vector / np.linalg.norm(vector)
 
