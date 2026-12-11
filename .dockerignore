@@ -1,0 +1,15 @@
+# Secrets and local state never go into an image
+.env
+.env.*
+!.env.example
+.venv/
+.git/
+.claude/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Rebuilt inside the image
+*.joblib
+tests/
+scripts/
